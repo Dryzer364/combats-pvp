@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Бойцовский Клуб PvP</title>
+  <script src="https://telegram.org"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #18181b; color: #f4f4f5;
+      margin: 0 auto; padding: 12px; max-width: 700px;
+    }
+    .card {
+      background: #27272a; padding: 14px; border-radius: 10px;
+      border: 1px solid #3f3f46; margin-bottom: 12px;
+    }
+    .fighters-grid { display: flex; gap: 10px; }
+    .fighters-grid .card { flex: 1; margin-bottom: 0; }
+    .xp-bar { width: 100%; height: 10px; background: #18181b; border-radius: 5px; overflow: hidden; margin: 6px 0; }
+    .xp-fill { height: 100%; background: #eab308; transition: width 0.3s; }
+    .stat-row { display: flex; justify-content: space-between; align-items: center; margin: 4px 0; font-size: 14px; }
+    .plus-btn {
+      width: 32px; min-height: 32px; padding: 0; margin: 0;
+      background: #16a34a; font-size: 18px; border-radius: 6px;
+    }
+    select, input, button {
+      width: 100%; min-height: 46px; font-size: 16px;
+      border-radius: 8px; border: 1px solid #52525b;
+      margin-top: 6px; margin-bottom: 10px; padding: 8px 12px;
+    }
+    select, input { background: #18181b; color: #fff; }
+    button { background: #dc2626; color: white; font-weight: bold; border: none; cursor: pointer; }
+    button:disabled { background: #52525b; cursor: not-allowed; }
+    .log {
+      height: 170px; overflow-y: auto; background: #09090b;
+      padding: 10px; border-radius: 8px; font-size: 14px; line-height: 1.45;
+      border: 1px solid #27272a; margin-top: 10px;
+    }
+    .warn { color: #f87171; font-weight: bold; font-size: 12px; }
+    @media (max-width: 600px) {
+      .fighters-grid { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Экран персонажа и поиска боя -->
+  <div id="lobby">
+    <div class="card">
+      <h3 style="margin-top:0;">Ваш боец</h3>
+      <input type="text" id="nickname" placeholder="Имя бойца">
+      <div id="profile-box" style="display:none;">
+        <div>Уровень: <strong id="p-lvl">1</strong> | Опыт: <span id="p-xp">0/20</span></div>
+        <div class="xp-bar"><div class="xp-fill" id="xp-fill" style="width:0%"></div></div>
+        <div style="margin: 8px 0; color: #4ade80;">Свободные очки: <strong id="p-pts">0</strong></div>
+        <div class="stat-row"><span>💪 Сила (урон): <strong id="s-str">3</strong></span><button class="plus-btn" onclick="addStat('str')">+</button></div>
+        <div class="stat-row"><span>💨 Ловкость (уворот): <strong id="s-agi">3</strong></span><button class="plus-btn" onclick="addStat('agi')">+</button></div>
+        <div class="stat-row"><span>🎯 Интуиция (крит): <strong id="s-int">3</strong></span><button class="plus-btn" onclick="addStat('int')">+</button></div>
+        <div class="stat-row"><span>❤️ Выносливость (HP): <strong id="s-end">3</strong></span><button class="plus-btn" onclick="addStat('end')">+</button></div>
+      </div>
+      <button id="login-btn" onclick="login()">Войти в клуб</button>
+      <button id="find-btn" onclick="findMatch()" style="display:none;">Найти соперника</button>
+      <p id="status" style="font-size: 14px; color: #a1a1aa; margin:0;"></p>
+    </div>
+  </div>
+
+  <!-- Экран боя -->
+  <div id="arena" style="display:none;">
+    <div class="fighters-grid" style="margin-bottom: 12px;">
+      <div class="card" id="f1-card"></div>
+      <div class="card" id="f2-card"></div>
+    </div>
+
+    <div class="card" id="controls">
+      <label><strong>Ваш удар:</strong></label>
+      <select id="attack" onchange="toggleDefense()">
+        <option value="Голову">Удар в Голову</option>
+        <option value="Грудь">Удар в Грудь</option>
+        <option value="Живот">Удар в Живот</option>
+        <option value="Пояс">Удар в Пояс</option>
+        <option value="Ноги">Удар в Ноги</option>
+        <option value="Оборона">🛡 Оборона (3 зоны, +30% уворот, -15 усталости)</option>
+      </select>
+
+      <label><strong>Ваш блок:</strong></label>
+      <select id="block">
+        <option value="Голову,Грудь">Блок: Голова + Грудь</option>
+        <option value="Грудь,Живот">Блок: Грудь + Живот</option>
+        <option value="Живот,Пояс">Блок: Живот + Пояс</option>
+        <option value="Пояс,Ноги">Блок: Пояс + Ноги</option>
+        <option value="Ноги,Голову">Блок: Ноги + Голова</option>
+        <option value="Без защиты">⚔️ Без защиты (+40% урон, 10% пробой блока)</option>
+      </select>
+
+      <button id="move-btn" onclick="sendMove()">Вперёд!</button>
+      <button id="back-btn" onclick="backToLobby()" style="display:none; background:#2563eb;">Вернуться к персонажу</button>
+      <p id="turn-status" style="margin: 4px 0 0 0; font-size: 14px; color: #fbbf24;"></p>
+    </div>
+
+    <div class="log" id="log"></div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    let currentRoom = null;
+    let tgUserId = 'web_' + Math.floor(Math.random() * 100000);
+
+    // Авторизация через Telegram Mini App
+    if (window.Telegram && window.Telegram.WebApp) {
+      const tg = window.Telegram.WebApp;
+      tg.ready();
+      tg.expand();
+      if (tg.initDataUnsafe?.user) {
+        tgUserId = 'tg_' + tg.initDataUnsafe.user.id;
+        document.getElementById('nickname').value = tg.initDataUnsafe.user.first_name;
+        login();
+      }
+    }
+
+    function login() {
+      const name = document.getElementById('nickname').value.trim();
+      socket.emit('login', { userId: tgUserId, name });
+      document.getElementById('login-btn').style.display = 'none';
+      document.getElementById('find-btn').style.display = 'block';
+      document.getElementById('profile-box').style.display = 'block';
+    }
+
+    socket.on('profile_update', (p) => {
+      document.getElementById('nickname').value = p.name;
+      document.getElementById('p-lvl').innerText = p.level;
+      const xpNeed = p.level * 20;
+      document.getElementById('p-xp').innerText = `${p.xp} / ${xpNeed}`;
+      document.getElementById('xp-fill').style.width = `${Math.min(100, (p.xp / xpNeed) * 100)}%`;
+      document.getElementById('p-pts').innerText = p.points;
+      document.getElementById('s-str').innerText = p.str;
+      document.getElementById('s-agi').innerText = p.agi;
+      document.getElementById('s-int').innerText = p.int;
+      document.getElementById('s-end').innerText = p.end;
+      document.querySelectorAll('.plus-btn').forEach(b => b.style.display = p.points > 0 ? 'inline-block' : 'none');
+    });
+
+    function addStat(stat) { socket.emit('add_stat', stat); }
+
+    function findMatch() {
+      socket.emit('find_match');
+      document.getElementById('find-btn').disabled = true;
+    }
+
+    socket.on('waiting', () => {
+      document.getElementById('status').innerText = 'Поиск соперника... (откройте во 2-й вкладке для теста)';
+    });
+
+    socket.on('match_start', ({ roomId, players }) => {
+      currentRoom = roomId;
+      document.getElementById('lobby').style.display = 'none';
+      document.getElementById('arena').style.display = 'block';
+      document.getElementById('log').innerHTML = '';
+      document.getElementById('move-btn').style.display = 'block';
+      document.getElementById('move-btn').disabled = false;
+      document.getElementById('back-btn').style.display = 'none';
+      document.getElementById('turn-status').innerText = 'Выберите удар и блок!';
+      renderFighters(players);
+    });
+
+    function renderFighters(players) {
+      const list = Object.values(players);
+      [list[0], list[1]].forEach((f, idx) => {
+        const penalty = Math.floor(f.fatigue / 10) * 2 + (f.fatigue >= 100 ? 10 : 0);
+        const exhaustWarn = f.fatigue >= 100 ? `<div class="warn">⚠️ ИСТОЩЕНИЕ (-10% доп. штраф)</div>` : '';
+        document.getElementById(`f${idx + 1}-card`).innerHTML = `
+          <div><strong>${f.name}</strong> [Ур. ${f.level}]</div>
+          <div style="color:#4ade80; font-weight:bold; margin:4px 0;">❤️ HP: ${f.hp} / ${f.maxHp}</div>
+          <div style="font-size:13px;">💨 Уворот: <strong>${f.dodge}%</strong> | 🎯 Крит: <strong>${f.crit}%</strong></div>
+          <div style="font-size:13px; color:#fbbf24;">⚡ Усталость: <strong>${f.fatigue}</strong> (-${penalty}% к статам)</div>
+          ${exhaustWarn}
+        `;
+      });
+    }
+
+    function sendMove() {
+      const attack = document.getElementById('attack').value;
+      const block = document.getElementById('block').value;
+      socket.emit('make_move', { roomId: currentRoom, attack, block });
+      document.getElementById('move-btn').disabled = true;
+      document.getElementById('turn-status').innerText = 'Ход отправлен. Ждём соперника...';
+    }
+
+    socket.on('turn_result', ({ players, log, winner }) => {
+      renderFighters(players);
+      const logBox = document.getElementById('log');
+      log.forEach(line => logBox.innerHTML += `<div>${line}</div>`);
+      logBox.scrollTop = logBox.scrollHeight;
+
+      if (winner) {
+        document.getElementById('turn-status').innerText = `🏆 Бой окончен! Победитель: ${winner}`;
+        document.getElementById('move-btn').style.display = 'none';
+        document.getElementById('back-btn').style.display = 'block';
+      } else {
+        document.getElementById('move-btn').disabled = false;
+        document.getElementById('turn-status').innerText = 'Ваш следующий ход!';
+      }
+    });
+
+    function backToLobby() {
+      document.getElementById('arena').style.display = 'none';
+      document.getElementById('lobby').style.display = 'block';
+      document.getElementById('find-btn').disabled = false;
+      document.getElementById('status').innerText = '';
+    }
+
+    function toggleDefense() {
+      const atk = document.getElementById('attack').value;

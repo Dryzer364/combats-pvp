@@ -1,0 +1,275 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.static('public'));
+
+// Временное хранилище профилей в памяти сервера (пока не подключена БД)
+const profiles = {};
+let waitingPlayer = null;
+const battles = {};
+
+function getProfile(id, name) {
+  if (!profiles[id]) {
+    profiles[id] = {
+      id,
+      name: name || 'Боец_' + String(id).slice(-4),
+      level: 1,
+      xp: 0,
+      points: 0,
+      str: 3, // Сила
+      agi: 3, // Ловкость
+      int: 3, // Интуиция
+      end: 3  // Выносливость
+    };
+  } else if (name) {
+    profiles[id].name = name;
+  }
+  return profiles[id];
+}
+
+// Расчет штрафа от усталости
+function getFatigueMultiplier(fatigue) {
+  let penalty = Math.floor(fatigue / 10) * 0.02; // -2% за каждые 10 усталости
+  if (fatigue >= 100) penalty += 0.10;           // еще -10% при достижении 100
+  return Math.max(0.1, 1 - penalty);
+}
+
+// Расчет шансов уворота и крита
+function calcChances(p1, p2, p1Defending = false) {
+  const m1 = getFatigueMultiplier(p1.fatigue);
+  const m2 = getFatigueMultiplier(p2.fatigue);
+
+  const effAgi1 = p1.agi * m1;
+  const effInt1 = p1.int * m1;
+  const effAgi2 = p2.agi * m2;
+  const effInt2 = p2.int * m2;
+
+  let dodge = 5 + (effAgi1 - (effAgi2 * 0.5 + effInt2 * 0.5)) * 5;
+  if (p1Defending) dodge += 30; // +30% в Обороне
+  dodge = Math.min(75, Math.max(0, Math.round(dodge)));
+
+  let crit = 5 + (effInt1 - (effInt2 * 0.5 + effAgi2 * 0.5)) * 5;
+  crit = Math.min(75, Math.max(0, Math.round(crit)));
+
+  return { dodge, crit };
+}
+
+io.on('connection', (socket) => {
+  // Вход и загрузка профиля
+  socket.on('login', ({ userId, name }) => {
+    const uid = userId || socket.id;
+    socket.userId = uid;
+    const profile = getProfile(uid, name);
+    socket.emit('profile_update', profile);
+  });
+
+  // Распределение очков характеристик
+  socket.on('add_stat', (stat) => {
+    const p = profiles[socket.userId];
+    if (!p || p.points <= 0) return;
+    if (['str', 'agi', 'int', 'end'].includes(stat)) {
+      p[stat] += 1;
+      p.points -= 1;
+      socket.emit('profile_update', p);
+    }
+  });
+
+  // Поиск соперника
+  socket.on('find_match', () => {
+    const p = profiles[socket.userId];
+    if (!p) return;
+
+    if (waitingPlayer && waitingPlayer.userId !== socket.userId) {
+      const s1 = waitingPlayer;
+      const s2 = socket;
+      waitingPlayer = null;
+
+      const roomId = `room_${s1.id}_${s2.id}`;
+      s1.join(roomId);
+      s2.join(roomId);
+
+      const prof1 = profiles[s1.userId];
+      const prof2 = profiles[s2.userId];
+
+      const createFighter = (sock, prof) => {
+        const maxHp = 60 + prof.end * 15;
+        return {
+          socketId: sock.id,
+          userId: prof.id,
+          name: prof.name,
+          level: prof.level,
+          str: prof.str,
+          agi: prof.agi,
+          int: prof.int,
+          end: prof.end,
+          hp: maxHp,
+          maxHp: maxHp,
+          fatigue: 0,
+          move: null
+        };
+      };
+
+      const f1 = createFighter(s1, prof1);
+      const f2 = createFighter(s2, prof2);
+
+      battles[roomId] = {
+        players: { [s1.id]: f1, [s2.id]: f2 }
+      };
+
+      const c1 = calcChances(f1, f2, false);
+      const c2 = calcChances(f2, f1, false);
+      f1.dodge = c1.dodge; f1.crit = c1.crit;
+      f2.dodge = c2.dodge; f2.crit = c2.crit;
+
+      io.to(roomId).emit('match_start', {
+        roomId,
+        players: battles[roomId].players
+      });
+    } else {
+      waitingPlayer = socket;
+      socket.emit('waiting');
+    }
+  });
+
+  // Обработка хода
+  socket.on('make_move', ({ roomId, attack, block }) => {
+    const battle = battles[roomId];
+    if (!battle || !battle.players[socket.id]) return;
+
+    battle.players[socket.id].move = { attack, block };
+    const ids = Object.keys(battle.players);
+    const p1 = battle.players[ids[0]];
+    const p2 = battle.players[ids[1]];
+
+    if (p1.move && p2.move) {
+      const log = [];
+
+      // 1. Обработка Обороны (восстановление -15 усталости до начала ударов)
+      [p1, p2].forEach(p => {
+        if (p.move.attack === 'Оборона') {
+          const oldF = p.fatigue;
+          p.fatigue = Math.max(0, p.fatigue - 15);
+          log.push(`🛡 ${p.name} ушёл в глухую оборону и восстановил ${oldF - p.fatigue} сил (усталость: ${p.fatigue}).`);
+        }
+      });
+
+      // Функция расчета одного удара
+      const resolveAttack = (attacker, defender) => {
+        if (attacker.move.attack === 'Оборона') return;
+
+        // +5 усталости атакующему за удар
+        attacker.fatigue += 5;
+
+        const isDefending = defender.move.attack === 'Оборона';
+        const isUnprotected = attacker.move.block === 'Без защиты';
+        const defUnprotected = defender.move.block === 'Без защиты';
+
+        const atkChances = calcChances(attacker, defender, false);
+        const defChances = calcChances(defender, attacker, isDefending);
+
+        // Проверка уворота
+        const rollDodge = Math.random() * 100;
+        if (rollDodge < defChances.dodge) {
+          log.push(`💨 ${defender.name} ловко увернулся от удара в ${attacker.move.attack}!`);
+          return;
+        }
+
+        // Проверка блока
+        const defZones = defUnprotected ? [] : defender.move.block.split(',');
+        const isBlocked = defZones.includes(attacker.move.attack);
+        const pierceBlock = isUnprotected && (Math.random() * 100 < 10); // 10% шанс пробить блок
+
+        if (isBlocked && !pierceBlock) {
+          log.push(`🛡 ${defender.name} заблокировал удар в ${attacker.move.attack}!`);
+          return;
+        }
+
+        if (isBlocked && pierceBlock) {
+          log.push(`💥 ${attacker.name} пробил блок в ${attacker.move.attack}!`);
+        }
+
+        // Расчет урона
+        const mAtk = getFatigueMultiplier(attacker.fatigue);
+        let baseDmg = (8 + attacker.str * 3 + Math.floor(Math.random() * 5)) * mAtk;
+        if (isUnprotected) baseDmg *= 1.4; // +40% урона без защиты
+
+        // Проверка крита
+        const isCrit = Math.random() * 100 < atkChances.crit;
+        if (isCrit) baseDmg *= 2;
+
+        const finalDmg = Math.max(1, Math.round(baseDmg));
+        defender.hp = Math.max(0, defender.hp - finalDmg);
+        defender.fatigue += 5; // +5 усталости за пропущенный удар
+
+        log.push(
+          `${isCrit ? '🔥 КРИТ! ' : '⚔️ '}${attacker.name} попал в ${attacker.move.attack} на ${finalDmg} урона!`
+        );
+      };
+
+      resolveAttack(p1, p2);
+      resolveAttack(p2, p1);
+
+      // Обновляем отображаемые шансы с учетом новой усталости
+      const c1 = calcChances(p1, p2, false);
+      const c2 = calcChances(p2, p1, false);
+      p1.dodge = c1.dodge; p1.crit = c1.crit;
+      p2.dodge = c2.dodge; p2.crit = c2.crit;
+
+      p1.move = null;
+      p2.move = null;
+
+      // Проверка окончания боя
+      let winnerName = null;
+      if (p1.hp <= 0 || p2.hp <= 0) {
+        const award = (fighter, won) => {
+          const prof = profiles[fighter.userId];
+          if (!prof) return;
+          prof.xp += won ? 10 : 1;
+          const xpNeeded = prof.level * 20;
+          if (prof.xp >= xpNeeded) {
+            prof.xp -= xpNeeded;
+            prof.level += 1;
+            prof.points += 2;
+          }
+          io.to(fighter.socketId).emit('profile_update', prof);
+        };
+
+        if (p1.hp <= 0 && p2.hp <= 0) {
+          winnerName = 'Ничья';
+          award(p1, false);
+          award(p2, false);
+        } else if (p1.hp <= 0) {
+          winnerName = p2.name;
+          award(p1, false);
+          award(p2, true);
+        } else {
+          winnerName = p1.name;
+          award(p1, true);
+          award(p2, false);
+        }
+      }
+
+      io.to(roomId).emit('turn_result', {
+        players: battle.players,
+        log,
+        winner: winnerName
+      });
+
+      if (winnerName) delete battles[roomId];
+    }
+  });
+
+  socket.on('disconnect', () => {
+    if (waitingPlayer && waitingPlayer.id === socket.id) {
+      waitingPlayer = null;
+    }
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Сервер запущен на порту ${PORT}`));
